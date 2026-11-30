@@ -1,0 +1,193 @@
+id: bug-0027-orca-ao-inplace-update-attribute-not-found
+title: "[ORCA] AO/AOCS/PAX 表 UPDATE 非分布键列时 ORCA 应出计划，而非回退 PG planner 报 'Attribute number N not found in project list'"
+category: bug_regression
+status: open
+severity: medium
+destructive: false
+
+source:
+  feishu_anchor: ""
+  reported_at: "2026-11-20"
+  fixed_version: ""
+  ext_doc_url: ""
+issue_url: "https://code.hashdata.xyz/field-engineering/dev_collaboration/-/issues/1057"
+tags: [orca, ao_row, ao_column, aocs, pax, append-optimized, update, split-update, in-place-update, optimizer-fallback, attribute-not-found, regression]
+
+description: |
+  issue #1057（某客户现场，rc/2.5.4 HEAD 5b053b543c8；本 case 在 SynxDB4 4.5.4-3 build 204 复现）：
+  对 AO / AOCS / PAX（append-optimized）表执行 UPDATE 且**未修改分布键列**时，GPORCA 抛内部异常
+
+      DXL-to-PlStmt Translation: Attribute number <N> not found in project list
+
+  ORCA 放弃出计划、**回退 PostgreSQL planner**。报错里的 N 是 ORCA 内部 colid（非 pg_attribute
+  物理列号，会随表/查询变化，曾见 85，本机复现为 9/8）。
+
+  根因（两处对"是否 split update"判断不一致）：
+    1) CExpressionPreprocessor::ConvertSplitUpdateToInPlaceUpdate —— 未改分布/分区键时降级为
+       in-place update，不生成 CLogicalSplit → DMLAction 列未被 project；
+    2) CTranslatorDXLToPlStmt::TranslateDXLDml —— 又对 non-block 表强制 isSplit=true；
+    3) AddJunkTargetEntryForColId 找不到 DMLAction/ctid 的 colid → CMappingColIdVarPlStmt 抛
+       ExmiDXL2PlStmtAttributeNotFound。
+  修复：commit befb03fea31 "Let ORCA plan an in-place UPDATE of append-optimized tables"
+  （上游 Issue #603；移除强制 split，nodeModifyTable.c/execnodes.h 新增 ri_projectNewNeedsOldTuple
+  使 AO 跳过按 tid 取旧元组）。cherry-pick MR !1568 → rc/2.5.4（2026-11-25 merged），计划 2.5.5 带。
+
+  **隐蔽性（信号设计关键）**：默认 optimizer_trace_fallback=off 时，UPDATE 照样返回 "UPDATE N"、
+  数据正确（回退 PG planner 成功），错误只进 coordinator 日志——naive 的"期望无报错"会在 BUG
+  存在时误判为绿。故本 case 用 **纯 EXPLAIN 探测 + optimizer_trace_fallback=on**：判定靠计划的
+  "Optimizer:" 行与回退原因，不靠 exit_code（EXPLAIN 回退时仍 exit 0）。
+
+  **本 case 验证修复**（§4.1.1：正面 expect=修复后行为，红=仍有此 BUG）：对 ao_row / ao_column /
+  pax 三种表各做 EXPLAIN UPDATE（不改分布键），期望 "Optimizer: GPORCA"（ORCA 真的出了计划）
+  且不含 "not found in project list" / "Postgres query optimizer"（无回退）。
+
+procedure: |
+  全程 kind:shell + psql。EXPLAIN 不改数据。每个探测 step 先 SET optimizer=on +
+  optimizer_trace_fallback=on 再 EXPLAIN UPDATE。
+  1) prep-build (step 1): 建 schema repro_attr + ao_row(orientation=row) / ao_col(orientation=column)
+     / pax(USING pax) 三表各 100 行；断言三表建好、各 100 行。
+  2) probe-ao-row / probe-ao-col / probe-pax (step 2/3/4，各一核心断言): EXPLAIN UPDATE <表> SET
+     c1=c1+1 WHERE id=5（不改分布键 id），期望 "Optimizer: GPORCA" 且不含回退串。
+     BUG 复现时：回退 → "Optimizer: Postgres query optimizer" + DETAIL "...Attribute number N not
+     found in project list" → 正面 marker 缺失 + not_contains 命中 → 红。
+expected: |
+  - prep-build：含 "AOROW_CNT=100" / "AOCOL_CNT=100" / "PAX_CNT=100"，无 ERROR/FATAL。
+  - probe-ao-row / probe-ao-col / probe-pax（各核心）：EXPLAIN UPDATE 计划含 "Optimizer: GPORCA"，
+    不含 "not found in project list" 与 "Postgres query optimizer"（修复后行为）。
+    BUG 复现时：含 "Optimizer: Postgres query optimizer" + "not found in project list"，
+    不含 "Optimizer: GPORCA" → 红。
+
+applies_to: {}
+preconditions: {}
+external_deps: []
+
+defaults:
+  database: gpadmin
+
+sessions: []
+
+setup:
+  - su - gpadmin -c "psql -h 127.0.0.1 -p 5432 -d gpadmin -c 'DROP SCHEMA IF EXISTS repro_attr CASCADE'"
+
+steps:
+  - name: "prep-build: 建 ao_row / ao_column(AOCS) / pax 三表各 100 行"
+    kind: shell
+    cmd: |
+      su - gpadmin -c 'psql -h 127.0.0.1 -p 5432 -d gpadmin -v ON_ERROR_STOP=1 -f -' 2>&1 <<'PGEOF'
+      CREATE SCHEMA IF NOT EXISTS repro_attr;
+      DROP TABLE IF EXISTS repro_attr.ao_row;
+      DROP TABLE IF EXISTS repro_attr.ao_col;
+      DROP TABLE IF EXISTS repro_attr.pax_t;
+      CREATE TABLE repro_attr.ao_row (id int, c1 int, c2 text, c3 int)
+        WITH (appendonly=true, orientation=row) DISTRIBUTED BY (id);
+      INSERT INTO repro_attr.ao_row SELECT g,g,'v'||g,g*2 FROM generate_series(1,100) g;
+      CREATE TABLE repro_attr.ao_col (id int, c1 int, c2 text, c3 int)
+        WITH (appendonly=true, orientation=column) DISTRIBUTED BY (id);
+      INSERT INTO repro_attr.ao_col SELECT g,g,'v'||g,g*2 FROM generate_series(1,100) g;
+      CREATE TABLE repro_attr.pax_t (id int, c1 int, c2 text, c3 int)
+        USING pax DISTRIBUTED BY (id);
+      INSERT INTO repro_attr.pax_t SELECT g,g,'v'||g,g*2 FROM generate_series(1,100) g;
+      SELECT 'AOROW_CNT='||count(*) FROM repro_attr.ao_row;
+      SELECT 'AOCOL_CNT='||count(*) FROM repro_attr.ao_col;
+      SELECT 'PAX_CNT='||count(*)   FROM repro_attr.pax_t;
+      PGEOF
+    timeout_ms: 60000
+    expect:
+      exit_code: 0
+      stdout_contains: ["AOROW_CNT=100", "AOCOL_CNT=100", "PAX_CNT=100"]
+      not_contains: ["ERROR", "FATAL"]
+
+  - name: "probe-ao-row（核心）: EXPLAIN UPDATE ao_row 不改分布键 应走 GPORCA(非回退 Attribute-not-found)"
+    kind: shell
+    cmd: |
+      su - gpadmin -c 'psql -h 127.0.0.1 -p 5432 -d gpadmin -f -' 2>&1 <<'PGEOF'
+      SET optimizer = on;
+      SET optimizer_trace_fallback = on;
+      EXPLAIN UPDATE repro_attr.ao_row SET c1 = c1 + 1 WHERE id = 5;
+      PGEOF
+    timeout_ms: 60000
+    expect:
+      exit_code: 0
+      stdout_contains: ["Optimizer: GPORCA"]
+      not_contains: ["not found in project list", "Postgres query optimizer"]
+
+  - name: "probe-ao-col（核心）: EXPLAIN UPDATE ao_column(AOCS) 不改分布键 应走 GPORCA"
+    kind: shell
+    cmd: |
+      su - gpadmin -c 'psql -h 127.0.0.1 -p 5432 -d gpadmin -f -' 2>&1 <<'PGEOF'
+      SET optimizer = on;
+      SET optimizer_trace_fallback = on;
+      EXPLAIN UPDATE repro_attr.ao_col SET c1 = c1 + 1 WHERE id = 5;
+      PGEOF
+    timeout_ms: 60000
+    expect:
+      exit_code: 0
+      stdout_contains: ["Optimizer: GPORCA"]
+      not_contains: ["not found in project list", "Postgres query optimizer"]
+
+  - name: "probe-pax（核心）: EXPLAIN UPDATE pax 表不改分布键 应走 GPORCA"
+    kind: shell
+    cmd: |
+      su - gpadmin -c 'psql -h 127.0.0.1 -p 5432 -d gpadmin -f -' 2>&1 <<'PGEOF'
+      SET optimizer = on;
+      SET optimizer_trace_fallback = on;
+      EXPLAIN UPDATE repro_attr.pax_t SET c1 = c1 + 1 WHERE id = 5;
+      PGEOF
+    timeout_ms: 60000
+    expect:
+      exit_code: 0
+      stdout_contains: ["Optimizer: GPORCA"]
+      not_contains: ["not found in project list", "Postgres query optimizer"]
+
+teardown:
+  - su - gpadmin -c "psql -h 127.0.0.1 -p 5432 -d gpadmin -c 'DROP SCHEMA IF EXISTS repro_attr CASCADE'"
+
+created_by: chenqiang
+created_at: "2026-11-30"
+notes: |
+  来源：内网 issue #1057（作者 chenqiang 本人；某客户现场，2026-11）。issue 自带复现报告给出
+  三类 AM（ao_row/ao_column/pax）的最小复现，本 case 一一对应为三个探测 step
+  （generic schema repro_attr，无客户标识）。
+
+  **BUG（确定性）**：UPDATE append-optimized 表（AO/AOCS/PAX）且不改分布键时，ORCA 对"是否
+  split update"两处判断不一致 → DXL→PlStmt 翻译找不到 DMLAction/ctid 的内部 colid → 抛
+  "Attribute number N not found in project list" → 放弃计划、回退 PG planner。N=ORCA 内部 colid，
+  非物理列号。
+
+  **信号设计（为何 EXPLAIN + trace_fallback=on，为何不看 exit_code）**：
+  - 默认 optimizer_trace_fallback=off 时，UPDATE 对客户端"看似成功"（返回 UPDATE N、数据正确，
+    因为回退 PG planner 成功了），错误只进 coordinator 日志。若按字面写 "UPDATE 应成功/无报错"，
+    BUG 存在时也会判绿——典型"看起来像成功"的假阳性。
+  - 故改用 **纯 EXPLAIN 探测**（不改数据、可反复跑）+ **optimizer_trace_fallback=on**（把回退
+    原因以 INFO/DETAIL 返回客户端）。判定信号 = 计划的 "Optimizer:" 行：
+      修复后 = "Optimizer: GPORCA"（ORCA 真出了 in-place update 计划）；
+      BUG 时 = "Optimizer: Postgres query optimizer" + DETAIL "...Attribute number N not found
+      in project list"。
+  - EXPLAIN 回退时 psql 仍 exit 0（回退是 INFO 非 client ERROR），故 exit_code 不区分，
+    仅作 sanity；真正区分靠 stdout_contains "Optimizer: GPORCA" + not_contains 回退串（双锁）。
+
+  **判定语义**（§4.1.1 正面期望=修复后行为）：三个探测 step 各断言本表 EXPLAIN 含
+  "Optimizer: GPORCA" 且不含 "not found in project list" / "Postgres query optimizer"。
+  每步只跑本表一条 EXPLAIN，"Optimizer: GPORCA" 即代表 ORCA 对该表的该 UPDATE 出了计划，
+  精确到 AM。三步分列确保三种 AM（含部分修复情形）各自独立判定（CLAUDE.md：claim 覆盖多种
+  情形必须每种都 assert 真走到）。
+
+  **反例（不触发，仅记录不入断言）**：真正改分布键的 UPDATE（如 `SET id=id+1000`）走 GPORCA
+  并带 Split 节点、不回退；heap 表不触发；optimizer=off 不触发（= 现场临时规避）。
+  注意 `SET id=id` 会被常量折叠成"未改分布键"仍触发，不是有效反例。
+
+  **根因与修复**：commit befb03fea31（上游 Issue #603）移除 translator 对 non-block 表的强制
+  split，新增 ri_projectNewNeedsOldTuple 跳过 AO 按 tid 取旧元组。cherry-pick 到 rc/2.5.4 =
+  MR !1568（2026-11-25 merged），计划随 2.5.5 发布。早期方案 8ccb8da3179 已被取代，勿用。
+
+  **本机验证（2026-11-30，SynxDB4 4.5.4-3 build 204，编译 2026-10-20，8 段）**：
+  - 该 build 编译时间早于 cherry-pick merge（2026-11-25），预期仍复现——实测
+    EXPLAIN UPDATE ao_row / ao_col / pax（不改分布键，trace_fallback=on）三者均
+    "INFO: GPORCA failed to produce a plan..." + DETAIL "...Attribute number 9 not found in
+    project list" + "Optimizer: Postgres query optimizer" → 三探测 step 预期红 = BUG 复现
+    （status=open）；prep-build 预期绿。
+  - 对照：heap 表 UPDATE 与 AO 真改分布键 UPDATE 均 "Optimizer: GPORCA"、无回退（坐实
+    "Optimizer: GPORCA" 是 ORCA 出计划的确切标志、可作正面 marker）。
+  - 诚实边界：仅在 build 204 实证复现；修复虽已 cherry-pick 进 rc/2.5.4，但本机无含该修复的
+    build，**未实证转绿**。待在 rc/2.5.4+(或 2.5.5) build 回归全绿后翻 status open→fixed、
+    回填 source.fixed_version = 验证不复现的 build 号。
