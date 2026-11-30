@@ -1,0 +1,187 @@
+id: bug-0028-pathkey-union-all-right-join-groupagg-createplan
+title: "[Planner] UNION ALL(两臂 GROUP BY) + RIGHT JOIN + sort-based GroupAggregate 应能出计划，而非 legacy planner 报 'could not find pathkey item to sort (createplan.c:7523)'"
+category: bug_regression
+status: open
+severity: medium
+destructive: false
+
+source:
+  feishu_anchor: ""
+  reported_at: "2026-11-20"
+  fixed_version: ""
+  ext_doc_url: ""
+issue_url: "https://code.hashdata.xyz/field-engineering/dev_collaboration/-/issues/1056"
+tags: [planner, legacy-planner, pathkey, createplan, union-all, right-join, group-aggregate, agg-sorted, enable-sort, enable-groupagg, orca-fallback, filter-aggregate, regression]
+
+description: |
+  issue #1056（某客户现场报表 SQL 的最小等价体；#738/MR !933 未覆盖的新 variant）：
+  某 SQL 在默认配置下 **plan 期**报
+
+      ERROR:  could not find pathkey item to sort (createplan.c:7523)
+
+  **空表即复现，无需造数**（报错发生在优化器生成计划时）。
+
+  要点：
+    - **不是 ORCA 的 bug**：该报错串只在 legacy（Postgres）planner 的 createplan.c 里
+      （:7523 prepare_sort_from_pathkeys）。
+    - 默认 optimizer=on 为何也报：SQL 里的 `COUNT(DISTINCT ...) FILTER (...)` 使 ORCA 因
+      "Aggregate functions with FILTER" 不支持而**回退 legacy planner**，再撞 legacy 的
+      pathkey 过度声明（optimizer on/off 都报，enable_sort=on 才报）。
+    - 定位到 **sort-based GroupAggregate（AGG_SORTED）**；现场消融确认必要成分 =
+      "两臂 UNION ALL + 每臂 GROUP BY 聚合 + RIGHT JOIN 到 VALUES 派生表"；外层
+      ORDER BY / 外层 GROUP BY / FILTER / COUNT(DISTINCT) 去掉仍报（非必要）。
+    - 根因（修复 MR "Fix missing child EC members in UNION ALL appendrel"）：
+      UNION ALL appendrel 的子 EquivalenceClass 成员缺失，使越过 Append + Hash RIGHT JOIN
+      后的 pathkey 无法在 createplan 对应到列。
+    - 临时绕过：`SET enable_groupagg=off`（推荐，仅关 sort-based 分组聚合）或
+      `SET enable_sort=off`（客户现用，影响面大）。
+
+  **本 case 验证修复**（§4.1.1：正面 expect=修复后行为，红=仍有此 BUG）：默认配置下
+  EXPLAIN 触发 SQL 应正常出计划（不报 createplan.c:7523），并打印成功 marker。
+
+procedure: |
+  kind:shell + psql（-v ON_ERROR_STOP=1）。EXPLAIN 不执行、空表、plan 期即触发。
+  1) prep-build (step 1): 建 schema repro_pk + 两张**空**表 dm_brn_stk_grd_trd（DISTRIBUTED BY
+     acnt_no）/ dm_month_1nhist（DISTRIBUTED REPLICATED）；断言两表建好。
+  2) probe-pathkey (step 2, 核心): 默认 optimizer=on / enable_sort=on 下 EXPLAIN 触发 SQL
+     （两臂 UNION ALL+GROUP BY+FILTER 聚合，RIGHT JOIN 到 VALUES 派生 fmt），随后
+     SELECT 成功 marker。期望出计划 + "PATHKEY_QUERY_OK=yes"，不含 createplan 报错。
+     BUG 复现时：EXPLAIN 在 plan 期报 createplan.c:7523 → ON_ERROR_STOP 中止 → marker
+     不打印 → psql exit 3 → 红。
+expected: |
+  - prep-build：含 "T1_OK=1" + "T2_OK=1"（两表建好），无 ERROR/FATAL。
+  - probe-pathkey（核心）：EXPLAIN 正常出计划、含 "PATHKEY_QUERY_OK=yes"，exit 0，
+    不含 "could not find pathkey item to sort" 与 "createplan.c"（修复后行为）。
+    BUG 复现时：含 "could not find pathkey item to sort (createplan.c:7523)"、exit 3、
+    marker 缺失 → 红。
+
+applies_to: {}
+preconditions: {}
+external_deps: []
+
+defaults:
+  database: gpadmin
+
+sessions: []
+
+setup:
+  - su - gpadmin -c "psql -h 127.0.0.1 -p 5432 -d gpadmin -c 'DROP SCHEMA IF EXISTS repro_pk CASCADE'"
+
+steps:
+  - name: "prep-build: 建 schema repro_pk + 两张空表（trd 分布表 + month 复制表）"
+    kind: shell
+    cmd: |
+      su - gpadmin -c 'psql -h 127.0.0.1 -p 5432 -d gpadmin -v ON_ERROR_STOP=1 -f -' 2>&1 <<'PGEOF'
+      CREATE SCHEMA IF NOT EXISTS repro_pk;
+      DROP TABLE IF EXISTS repro_pk.dm_brn_stk_grd_trd;
+      DROP TABLE IF EXISTS repro_pk.dm_month_1nhist;
+      CREATE TABLE repro_pk.dm_brn_stk_grd_trd (
+          base_dt bpchar(8) NOT NULL, brn_grp_no varchar(9) NOT NULL,
+          mgemp_no bpchar(9) NOT NULL, acnt_no varchar(20) NOT NULL,
+          clnt_no varchar(20) NOT NULL, isu_mgn_grd bpchar(1) NOT NULL,
+          norm_trd_amt numeric NOT NULL, loan_trd_amt numeric NOT NULL
+      ) DISTRIBUTED BY (acnt_no);
+      CREATE TABLE repro_pk.dm_month_1nhist (
+          row_no int4, row_no_with_today int4, ym bpchar(6) NOT NULL,
+          start_dt bpchar(8), end_dt bpchar(8),
+          start_dt_ord_able bpchar(8), end_dt_ord_able bpchar(8)
+      ) DISTRIBUTED REPLICATED;
+      SELECT 'T1_OK='||count(*) FROM pg_class WHERE oid='repro_pk.dm_brn_stk_grd_trd'::regclass;
+      SELECT 'T2_OK='||count(*) FROM pg_class WHERE oid='repro_pk.dm_month_1nhist'::regclass;
+      PGEOF
+    timeout_ms: 60000
+    expect:
+      exit_code: 0
+      stdout_contains: ["T1_OK=1", "T2_OK=1"]
+      not_contains: ["ERROR", "FATAL"]
+
+  - name: "probe-pathkey（核心）: 默认配置 EXPLAIN UNION ALL+RIGHT JOIN+GroupAgg 应出计划(非 createplan.c:7523)"
+    kind: shell
+    cmd: |
+      su - gpadmin -c 'psql -h 127.0.0.1 -p 5432 -d gpadmin -v ON_ERROR_STOP=1 -f -' 2>&1 <<'PGEOF'
+      EXPLAIN SELECT MAX(fmt.grd) AS grd
+           , MAX(decode(ym_ord, 3, COALESCE(rst.clnt_cnt,0)))   AS total_1
+           , MAX(decode(ym_ord, 3, COALESCE(rst.clnt_cnt_c,0))) AS cash_1
+           , MAX(decode(ym_ord, 3, COALESCE(rst.clnt_cnt_l,0))) AS loan_1
+      FROM (
+          SELECT trd.isu_mgn_grd AS grd, mth.ym
+               , COUNT(DISTINCT trd.clnt_no) AS clnt_cnt
+               , COUNT(DISTINCT trd.clnt_no) FILTER (WHERE trd.norm_trd_amt > 0) AS clnt_cnt_c
+               , COUNT(DISTINCT trd.clnt_no) FILTER (WHERE trd.loan_trd_amt > 0) AS clnt_cnt_l
+          FROM repro_pk.dm_brn_stk_grd_trd trd
+          INNER JOIN repro_pk.dm_month_1nhist mth ON trd.base_dt BETWEEN mth.start_dt AND mth.end_dt
+          WHERE trd.brn_grp_no = 'G100' AND mth.row_no_with_today <= 3
+          GROUP BY trd.isu_mgn_grd, mth.ym
+          UNION ALL
+          SELECT trd.isu_mgn_grd AS grd, mth.ym
+               , COUNT(DISTINCT trd.clnt_no) AS clnt_cnt
+               , COUNT(DISTINCT trd.clnt_no) FILTER (WHERE trd.norm_trd_amt > 0) AS clnt_cnt_c
+               , COUNT(DISTINCT trd.clnt_no) FILTER (WHERE trd.loan_trd_amt > 0) AS clnt_cnt_l
+          FROM repro_pk.dm_brn_stk_grd_trd trd
+          INNER JOIN repro_pk.dm_month_1nhist mth ON trd.base_dt BETWEEN mth.start_dt AND mth.end_dt
+          WHERE 0 <> 0 AND trd.brn_grp_no = 'G100' AND trd.mgemp_no = '000000001'
+            AND mth.row_no_with_today <= 3
+          GROUP BY trd.isu_mgn_grd, mth.ym
+      ) rst
+      RIGHT JOIN (
+          SELECT * FROM (VALUES ('1','S'),('2','A'),('3','B'),('4','C'),
+                               ('5','D'),('6','E'),('7','X')) grd (grd_ord, grd)
+          CROSS JOIN (
+              SELECT mth.row_no_with_today AS ym_ord, mth.ym
+              FROM repro_pk.dm_month_1nhist mth WHERE row_no_with_today <= 3
+          ) mth
+      ) fmt ON fmt.grd = rst.grd AND fmt.ym = rst.ym
+      GROUP BY fmt.grd_ord
+      ORDER BY fmt.grd_ord;
+      SELECT 'PATHKEY_QUERY_OK=yes';
+      PGEOF
+    timeout_ms: 60000
+    expect:
+      exit_code: 0
+      stdout_contains: ["PATHKEY_QUERY_OK=yes"]
+      not_contains: ["could not find pathkey item to sort", "createplan.c"]
+
+teardown:
+  - su - gpadmin -c "psql -h 127.0.0.1 -p 5432 -d gpadmin -c 'DROP SCHEMA IF EXISTS repro_pk CASCADE'"
+
+created_by: chenqiang
+created_at: "2026-11-30"
+notes: |
+  来源：内网 issue #1056（作者 chenqiang 本人；某客户现场报表 SQL）。本 case 用 issue 自带、
+  现场单变量消融后的**最小等价体**（generic schema repro_pk，表/列为通用数据模型名，已去除
+  客户 schema 前缀与业务标识）。关联 #738 / MR !933（fix_issue_738），本条是同家族 !933 未
+  覆盖的新 variant。
+
+  **BUG（确定性，plan 期）**：两臂 UNION ALL（每臂 GROUP BY 聚合）+ RIGHT JOIN 到 VALUES 派生表
+  时，sort-based GroupAggregate（AGG_SORTED）的 pathkey 越过 Append + Hash RIGHT JOIN 向上传播
+  后，在 legacy planner createplan.c:7523（prepare_sort_from_pathkeys）找不到对应列 → 报
+  "could not find pathkey item to sort"。空表即复现（纯 plan 期）。
+
+  **为何默认 optimizer=on 也报**：SQL 的 `COUNT(DISTINCT ...) FILTER (...)` 使 ORCA 因
+  "Aggregate functions with FILTER" 不支持而回退 legacy planner，再撞此 bug。现场矩阵：
+  optimizer on/off 皆报（纯 legacy 问题），enable_sort=on 才报，enable_groupagg=off / enable_sort=off
+  可避。与 bug-0027 的"静默回退"不同——本 bug 是**真 client ERROR**（query 默认直接失败）。
+
+  **信号设计**：plan 期硬 ERROR，故用 EXPLAIN（不执行、空表）探测 + 末尾成功 marker。
+  正面期望（§4.1.1 修复后行为）：EXPLAIN 出计划 + "PATHKEY_QUERY_OK=yes" + exit 0 +
+  not_contains createplan 报错。BUG 存在时 ON_ERROR_STOP=1 → EXPLAIN 报错中止 → marker 不
+  打印 → exit 3 + stdout 含 "could not find pathkey item to sort (createplan.c:7523)" → 三重锁判红。
+
+  **必要/非必要成分**（现场消融，记录不入断言）：必须=两臂 UNION ALL + 每臂 GROUP BY + RIGHT
+  JOIN 到 VALUES；非必须（去掉仍报）=外层 ORDER BY、外层 GROUP BY grd_ord、FILTER、
+  COUNT(DISTINCT)、第一臂 CASE 子查询、第二臂 cmpst join。本 case 保留 FILTER/COUNT(DISTINCT)
+  以让默认 optimizer=on 也经 ORCA 回退命中（= 客户现场默认场景）。
+
+  **根因与修复**：MR "Fix missing child EC members in UNION ALL appendrel"（补 UNION ALL
+  appendrel 的子 EquivalenceClass 成员）已合三分支：!1582→rc/2.5.4（2026-11-28）、!1578→main、
+  !1577→2x_stable（2026-11-30）。
+
+  **本机验证（2026-11-30，SynxDB4 4.5.4-3 build 204 = lightning 2.5.4，编译 2026-10-20，8 段）**：
+  - 该 build 编译早于修复 merge（2026-11-28），预期仍复现——实测默认配置 EXPLAIN 触发 SQL
+    稳定报 `could not find pathkey item to sort (createplan.c:7523)`、psql exit 3、marker 未打印
+    → probe-pathkey 预期红 = BUG 复现（status=open）；prep-build 预期绿。
+  - 对照：`SET enable_groupagg=off` 后同 SQL 正常出计划（exit 0）→ 坐实绕过有效、根因在
+    sort-based GroupAgg 的 pathkey。
+  - 诚实边界：仅在 build 204 实证复现；修复虽已合入 rc/2.5.4（!1582），但本机无含该修复的
+    build，**未实证转绿**。待在 rc/2.5.4+ build 回归全绿后翻 status open→fixed、回填
+    source.fixed_version = 验证不复现的 build 号。
