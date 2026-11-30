@@ -1,0 +1,175 @@
+id: bug-0029-ao-aoco-unique-index-single-insert-missed
+title: "[AO/AOCO] 唯一索引在同一条 INSERT 内部漏判：含重复键的单条 INSERT 应报 duplicate key，而非静默插入成功"
+category: bug_regression
+status: open
+severity: high
+destructive: false
+
+source:
+  feishu_anchor: ""
+  reported_at: "2026-11-10"
+  fixed_version: ""
+  ext_doc_url: ""
+issue_url: "https://code.hashdata.xyz/field-engineering/dev_collaboration/-/issues/1027"
+tags: [ao_row, ao_column, aoco, unique-index, primary-key, block-directory, minipage, placeholder, duplicate-key, insert, data-correctness, regression]
+
+description: |
+  issue #1027（cloned from #985；复现版本 Lightning 2.8.0 / SynxDB 4.8.0；本 case 在
+  SynxDB4 4.5.4-3 build 204 复现）：对带唯一索引（primary key）的 **AO_ROW / AO_COLUMN(AOCO)**
+  表，执行**单条 INSERT** 且该命令内部就含重复键时，唯一性检查漏判——本应报
+  `duplicate key value violates unique constraint`，实际**静默插入成功**（INSERT 0 N），
+  表里留下重复键行（数据正确性问题）。
+
+  根因：块目录（block directory）的 placeholder 行只在每个 insertDesc **第一次插入时写一次**；
+  第一个 minipage 写满后 placeholder 行被 UPDATE 掉，之后的 minipage 在落盘前没有任何可见块
+  目录行覆盖，唯一性检查（aoco_index_unique_check -> AppendOnlyBlockDirectory_CoversTuple）
+  **看不到本命令刚插入的行** → 对落在后续 minipage 的重复键漏判。PAX 不受影响。
+
+  触发条件：必须**写满至少一个 minipage**（placeholder 被 UPDATE 掉）才暴露。默认
+  `gp_blockdirectory_minipage_size=161` 下需大量行（AO_ROW 默认 3M 行即触发）；把该 GUC 调小到
+  **4**，**20 万行**即可快速稳定触发 AO_ROW 与 AO_COLUMN（本 case 采用，<1s）。
+
+  **本 case 验证修复**（§4.1.1：正面 expect=修复后行为，红=仍有此 BUG。注意信号是"反"的——
+  修复后 INSERT **应该报错**）：对 AO_ROW / AO_COLUMN 各做"含重复键的单条 INSERT"，期望
+  报 `duplicate key value violates unique constraint` 且重复键未落库（DUP=0）。
+  BUG 复现时：INSERT 静默成功、无报错、DUP=2 → 正面 marker 缺失 → 红。
+  另以 HEAP 表做负向对照（必然报 duplicate key），证明构造的确为重复键、非假数据。
+
+procedure: |
+  kind:shell + psql。每步 psql 脚本顶部 `SET gp_blockdirectory_minipage_size=4` 以 20 万行
+  快速触发；不加 ON_ERROR_STOP（让 INSERT 报错后 psql 继续跑 marker SELECT、exit 0），
+  用 2>&1 收 segment 报错进 stdout。
+  1) heap-control (step 1, 对照): HEAP 表同样"含重复键单条 INSERT"，必报 duplicate key（证明
+     重复键构造真实）；期望含报错 + HEAP_TOTAL=0。
+  2) probe-aoco (step 2, 核心): AO_COLUMN(zstd/blocksize=8192) minipage=4，200k 行含重复键 INSERT，
+     期望报 duplicate key + AOCO_DUP=0（修复后）。BUG 时 INSERT 成功、AOCO_DUP=2 → 红。
+  3) probe-aorow (step 3, 核心): AO_ROW minipage=4，200k 行含重复键 INSERT，期望报 duplicate key +
+     AOROW_DUP=0（修复后）。BUG 时 AOROW_DUP=2 → 红。
+expected: |
+  - heap-control：含 "duplicate key value violates unique constraint" + "HEAP_TOTAL=0"
+    （HEAP 总是即时判重，INSERT 回滚），无论 build 新旧都绿（对照）。
+  - probe-aoco（核心）：含 "duplicate key value violates unique constraint" + "AOCO_DUP=0"，
+    不含 "AOCO_DUP=2"（修复后行为）。BUG 复现时：INSERT 静默成功、无 duplicate-key 报错、
+    "AOCO_DUP=2" → 红。
+  - probe-aorow（核心）：含 "duplicate key value violates unique constraint" + "AOROW_DUP=0"，
+    不含 "AOROW_DUP=2"（修复后行为）。BUG 复现时："AOROW_DUP=2" → 红。
+
+applies_to: {}
+preconditions: {}
+external_deps: []
+
+defaults:
+  database: gpadmin
+
+sessions: []
+
+setup:
+  - su - gpadmin -c "psql -h 127.0.0.1 -p 5432 -d gpadmin -c 'DROP SCHEMA IF EXISTS repro_uniq CASCADE'"
+
+steps:
+  - name: "heap-control（对照）: HEAP 含重复键单条 INSERT 必报 duplicate key（证明重复键真实）"
+    kind: shell
+    cmd: |
+      su - gpadmin -c 'psql -h 127.0.0.1 -p 5432 -d gpadmin -f -' 2>&1 <<'PGEOF'
+      CREATE SCHEMA IF NOT EXISTS repro_uniq;
+      DROP TABLE IF EXISTS repro_uniq.t_heap_ctl;
+      CREATE TABLE repro_uniq.t_heap_ctl (id bigint not null, pad text, primary key (id))
+        DISTRIBUTED BY (id);
+      INSERT INTO repro_uniq.t_heap_ctl
+        SELECT case when i=150000 then 149999 else i end, 'x' FROM generate_series(1,200000) i;
+      SELECT 'HEAP_TOTAL='||count(*) FROM repro_uniq.t_heap_ctl;
+      PGEOF
+    timeout_ms: 60000
+    expect:
+      exit_code: 0
+      stdout_contains:
+        - "duplicate key value violates unique constraint"
+        - "HEAP_TOTAL=0"
+
+  - name: "probe-aoco（核心）: AO_COLUMN minipage=4 含重复键单条 INSERT 应报 duplicate key(非静默漏判)"
+    kind: shell
+    cmd: |
+      su - gpadmin -c 'psql -h 127.0.0.1 -p 5432 -d gpadmin -f -' 2>&1 <<'PGEOF'
+      SET gp_blockdirectory_minipage_size = 4;
+      CREATE SCHEMA IF NOT EXISTS repro_uniq;
+      DROP TABLE IF EXISTS repro_uniq.t_aoco_mp4;
+      CREATE TABLE repro_uniq.t_aoco_mp4 (id bigint not null, pad text, primary key (id))
+        USING ao_column WITH (compresstype=zstd, compresslevel=1, blocksize=8192)
+        DISTRIBUTED BY (id);
+      INSERT INTO repro_uniq.t_aoco_mp4
+        SELECT case when i=150000 then 149999 else i end, 'x' FROM generate_series(1,200000) i;
+      SELECT 'AOCO_DUP='||count(*) FROM repro_uniq.t_aoco_mp4 WHERE id=149999;
+      SELECT 'AOCO_TOTAL='||count(*) FROM repro_uniq.t_aoco_mp4;
+      PGEOF
+    timeout_ms: 60000
+    expect:
+      exit_code: 0
+      stdout_contains:
+        - "duplicate key value violates unique constraint"
+        - "AOCO_DUP=0"
+      not_contains: ["AOCO_DUP=2"]
+
+  - name: "probe-aorow（核心）: AO_ROW minipage=4 含重复键单条 INSERT 应报 duplicate key(非静默漏判)"
+    kind: shell
+    cmd: |
+      su - gpadmin -c 'psql -h 127.0.0.1 -p 5432 -d gpadmin -f -' 2>&1 <<'PGEOF'
+      SET gp_blockdirectory_minipage_size = 4;
+      CREATE SCHEMA IF NOT EXISTS repro_uniq;
+      DROP TABLE IF EXISTS repro_uniq.t_aorow_mp4;
+      CREATE TABLE repro_uniq.t_aorow_mp4 (id bigint not null, pad text, primary key (id))
+        USING ao_row DISTRIBUTED BY (id);
+      INSERT INTO repro_uniq.t_aorow_mp4
+        SELECT case when i=150000 then 149999 else i end, 'x' FROM generate_series(1,200000) i;
+      SELECT 'AOROW_DUP='||count(*) FROM repro_uniq.t_aorow_mp4 WHERE id=149999;
+      SELECT 'AOROW_TOTAL='||count(*) FROM repro_uniq.t_aorow_mp4;
+      PGEOF
+    timeout_ms: 60000
+    expect:
+      exit_code: 0
+      stdout_contains:
+        - "duplicate key value violates unique constraint"
+        - "AOROW_DUP=0"
+      not_contains: ["AOROW_DUP=2"]
+
+teardown:
+  - su - gpadmin -c "psql -h 127.0.0.1 -p 5432 -d gpadmin -c 'DROP SCHEMA IF EXISTS repro_uniq CASCADE'"
+
+created_by: chenqiang
+created_at: "2026-11-30"
+notes: |
+  来源：内网 issue #1027（作者 yangyu，cloned from #985）。复现方法取自 #985 的完整复现脚本
+  （`issue985-ao-aoco-unique-index-single-insert/repro_issue985.sql`，generic id/pad，无客户标识）。
+
+  **BUG（确定性，数据正确性）**：AO_ROW / AO_COLUMN 表唯一索引在**同一条 INSERT 内部漏判**——
+  块目录 placeholder 行只在 insertDesc 首次插入写一次，首个 minipage 写满后 placeholder 被
+  UPDATE 掉，后续 minipage 落盘前无可见块目录行，唯一性检查（aoco_index_unique_check ->
+  AppendOnlyBlockDirectory_CoversTuple）看不到本命令刚插入的行 → 落在后续 minipage 的重复键被
+  漏判、静默插入成功。PAX 免疫。COPY 同样漏判（#985 用例 5.7）。
+
+  **触发条件与为何用 minipage=4**：必须写满 ≥1 个 minipage 才暴露。默认
+  gp_blockdirectory_minipage_size=161 需大量行（AO_ROW 默认 3M 才触发；AOCO 分区表默认配置下
+  即便 20M 也可能因分布/分区不够填满而不触发——作者本机初测即踩此坑）。把该 session GUC 调到
+  **4**，20 万行即可快速稳定触发 AO_ROW 与 AO_COLUMN（<1s），是 #985 给出的确定性最小复现。
+
+  **信号设计（反向：修复后应报错）**：本 bug 的"正确行为"是 INSERT **报 duplicate key**，故
+  正面期望 = stdout 含 "duplicate key value violates unique constraint" + 重复键未落库
+  （AOCO_DUP=0 / AOROW_DUP=0）。不加 ON_ERROR_STOP（让 INSERT 报错后 psql 继续跑 marker、
+  exit 0；用 2>&1 收 segment 报错）。BUG 时 INSERT 静默成功 → 无 duplicate-key 报错 +
+  DUP=2 → stdout_contains 失败 + not_contains 命中 → 红（双锁）。HEAP 负向对照证明构造的确
+  为重复键（HEAP 必即时判重、INSERT 回滚、HEAP_TOTAL=0），排除"假数据假过"。
+
+  **根因修复**：MR !1567 "Write a placeholder block directory row for every minipage"
+  （把 2x_stable 的 !1459 / `19de9a875ac` cherry-pick 到 rc/2.5.4；main 对应 !1458）
+  merged → rc/2.5.4（2026-11-20）；改 appendonlyblockdirectory.c / cdbappendonlyblockdirectory.h
+  等，为每个 minipage 都写 placeholder 块目录行。
+
+  **本机验证（2026-11-30，SynxDB4 4.5.4-3 build 204 = lightning 2.5.4，编译 2026-10-20，8 段）**：
+  - 该 build 编译早于修复 merge（2026-11-20），预期仍复现——实测
+    minipage=4 AO_COLUMN 200k / AO_ROW 200k 的含重复键 INSERT 均 `INSERT 0 200000`（无报错）、
+    DUP=2 → 两核心 step 预期红 = BUG 复现（status=open）；heap-control 预期绿（报 duplicate key）。
+    另验 AO_ROW 默认 minipage 3M 行同样漏判（DUP=2），与 #985 一致。
+  - 诚实修正：作者初测用「默认 minipage(161) + 分区 AOCO」在 20M/5M 行下**未触发**（duplicate
+    被正确捕获），一度误判为"已修"；补上 #985 的 gp_blockdirectory_minipage_size=4 后稳定复现，
+    坐实 bug 在 build 204 存在。教训：复现失败不等于已修，缺的是正确触发条件（minipage GUC）。
+  - 诚实边界：仅在 build 204 实证复现；修复虽已合入 rc/2.5.4（!1567），本机无含该修复的 build，
+    **未实证转绿**。待在 rc/2.5.4+ build 回归全绿后翻 status open→fixed、回填 source.fixed_version。
