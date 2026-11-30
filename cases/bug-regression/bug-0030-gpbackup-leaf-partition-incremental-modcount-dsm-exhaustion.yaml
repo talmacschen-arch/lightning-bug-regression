@@ -1,0 +1,197 @@
+id: bug-0030-gpbackup-leaf-partition-incremental-modcount-dsm-exhaustion
+title: "[gpbackup] --leaf-partition-data (+ --incremental) 采集 AO modcount 逐表 gp_dist_random，表数超 DSM 上限时备份崩溃 too many dynamic shared memory segments (53000)"
+category: bug_regression
+status: open
+severity: high
+destructive: false
+
+source:
+  feishu_anchor: ""
+  reported_at: "2026-11-11"
+  fixed_version: ""
+  ext_doc_url: ""
+issue_url: "https://code.hashdata.xyz/field-engineering/dev_collaboration/-/issues/1013"
+tags: [gpbackup, cloudberry-backup, incremental, leaf-partition-data, modcount, ao_row, ao_column, aoseg, gp_dist_random, dsm, shared-memory, 53000, scalability, regression]
+
+description: |
+  issue #1013（现场 tibk-gp-011 / SynxDB4 4.5.4-4；本 case 在 SynxDB4 4.5.4-3 build 204 +
+  bundled gpbackup 2.2.0 复现）：对 **AO/CO 表数量很大**的库跑 `gpbackup --leaf-partition-data`
+  （或叠加 `--incremental`），在「采集 AO 表 row mod count」阶段抛
+  `ERROR: too many dynamic shared memory segments (SQLSTATE 53000)`，整个备份中止。
+
+  根因（gpbackup 侧，确定）：增量元数据采集函数 `getAllModCounts`
+  （backup/queries_incremental.go）是一个 **Go 串行 for 循环，一张 AO/CO 表发一条查询**，
+  每条是 `SELECT COALESCE(sum(modcount),0) FROM gp_dist_random('pg_aoseg.<aoseg>')`。
+  `gp_dist_random` 每次在全 segment 上拉 gang 做分发，占用 coordinator/segment 的 DSM 槽位。
+  同文件其它两个增量元数据函数（`getLastDDLTimestamps` / `getAORelFileNodes`）都是**一条 SQL
+  查全部表**，唯独 modcount 不做批处理，复杂度 O(表数)。当库内 AO/CO 叶子表数 N 累积占用超过
+  **服务端 DSM 槽位上限 ≈ 64 + 5 × MaxBackends**（MaxBackends ≈ max_connections +
+  max_worker_processes + autovacuum_max_workers + max_wal_senders + 1）时，某张表上抛 53000；
+  `getModCount` 用 `gplog.FatalOnError` → 第一张命中上限即让整个备份 abort。
+
+  触发点是 `--leaf-partition-data`（非必须 `--incremental`）：
+  `collectsIncrementalMetadata()`（backup/backup.go）= `!(METADATA_ONLY||DATA_ONLY) &&
+  LEAF_PARTITION_DATA` → 只要带 `--leaf-partition-data` 的全备也会采集 AO modcount（给将来增分种
+  数据）；`--incremental` 同样走这条路。本 case 覆盖用户现场的 `--leaf-partition-data
+  --incremental` 组合命令，并以单独的 base 全备作对照。
+
+  **本 case 验证修复**（§4.1.1：正面 expect = 修复后行为=备份成功；红 = 仍有此 BUG=崩溃）：
+  正面期望 incremental 备份 "Backup completed successfully" 且不含 "too many dynamic shared
+  memory segments"。BUG 复现时：gpbackup 以 exit 2 中止、stdout 含 53000 → 三重红。
+  base 全备（表数在上限内）作对照：无论 build 新旧都应成功，证明备份管线本身正常、单纯是
+  modcount O(N) 分发压垮 DSM。
+
+procedure: |
+  kind:shell，调集群自带 gpbackup（$GPHOME/bin，gpadmin 登录 env 已含）。三段：
+  1) seed-base（step 1）：建 schema dsm_1013 + 500 张 AO/CO 平表（ao_row / ao_column 交替，空表
+     即可——getAllModCounts 遍历所有 AO 关系不看行数）。500 在本集群 DSM 上限内。
+  2) base-backup（step 2, 对照）：`gpbackup --leaf-partition-data` @500 表 → 应成功，既做
+     `--incremental` 的基底，又证明备份管线正常（build 新旧都绿）。
+  3) grow（step 3）：把 schema 加到 2000 张 AO 表（远超本集群 DSM 上限 ≈704，实测阈值在
+     1000~1500 之间；2000 留足余量稳定触发）。
+  4) incremental-backup（step 4, 核心=用户真实命令）：`gpbackup --leaf-partition-data
+     --incremental` → 修复后应成功；BUG 时在 "Querying table row mod counts" 后抛 53000、
+     exit 2 → 红。
+  注：用 2000 张平表等价于 2000 个叶子分区——getAllModCounts 按「AO 关系数」循环，叶子分区就是
+  一个 AO 关系，与是否分区无关；平表更快更稳，故用平表并在此说明等价性。
+expected: |
+  - step 2 base-backup（对照）：exit 0 + "Backup completed successfully"（500 表在 DSM 上限内，
+    无论 build 新旧都绿；证明备份管线正常 + 为 incremental 建基底）。
+  - step 4 incremental（核心）：修复后 exit 0 + "Backup completed successfully"，不含 "too many
+    dynamic shared memory segments"。BUG 复现时：gpbackup abort、exit 2、stdout 含
+    "too many dynamic shared memory segments (SQLSTATE 53000)" → exit_code / stdout_contains /
+    not_contains 三重红。
+
+applies_to: {}
+preconditions: {}
+external_deps: []
+
+defaults:
+  database: gpadmin
+
+sessions: []
+
+setup:
+  # 仅 DROP SCHEMA（含 `psql ` 子串 → 路由到 shell driver）。backup-dir 的清理/建目录放到
+  # base-backup step 内（显式 kind:shell，且需以 gpadmin 身份建目录供 gpbackup 写入），
+  # 不走 setup 字符串——非 psql 的 rm/mkdir 字符串会被 normalizer 当 SQL 执行而失败。
+  - su - gpadmin -c "psql -h 127.0.0.1 -p 5432 -d gpadmin -qAtc 'DROP SCHEMA IF EXISTS dsm_1013 CASCADE'"
+
+steps:
+  - name: "seed-base: 建 schema + 500 张 AO/CO 平表（base 规模，DSM 上限内）"
+    kind: shell
+    cmd: |
+      su - gpadmin -c 'psql -h 127.0.0.1 -p 5432 -d gpadmin -f -' 2>&1 <<'PGEOF'
+      CREATE SCHEMA IF NOT EXISTS dsm_1013;
+      DO $$ BEGIN
+        FOR i IN 1..500 LOOP
+          EXECUTE format('CREATE TABLE dsm_1013.t%s (id int, v text) USING %s DISTRIBUTED BY (id)',
+            lpad(i::text,4,'0'), CASE WHEN i%2=0 THEN 'ao_column' ELSE 'ao_row' END);
+        END LOOP;
+      END $$;
+      SELECT 'BASE_TABLES='||count(*) FROM pg_class
+        WHERE relnamespace='dsm_1013'::regnamespace AND relkind='r';
+      PGEOF
+    timeout_ms: 180000
+    expect:
+      exit_code: 0
+      stdout_contains:
+        - "BASE_TABLES=500"
+
+  - name: "base-backup（对照）: gpbackup --leaf-partition-data @500 应成功（建基底 + 证明管线正常）"
+    kind: shell
+    cmd: |
+      su - gpadmin -c 'source $GPHOME/greenplum_path.sh;
+        rm -rf /tmp/bk_bug1013; mkdir -p /tmp/bk_bug1013;
+        gpbackup --dbname gpadmin --backup-dir /tmp/bk_bug1013 --include-schema dsm_1013 --leaf-partition-data --jobs 1' 2>&1
+    timeout_ms: 120000
+    expect:
+      exit_code: 0
+      stdout_contains:
+        - "Backup completed successfully"
+      not_contains: ["too many dynamic shared memory segments"]
+
+  - name: "grow: 把 dsm_1013 加到 2000 张 AO 表（超 DSM 槽位上限）"
+    kind: shell
+    cmd: |
+      su - gpadmin -c 'psql -h 127.0.0.1 -p 5432 -d gpadmin -f -' 2>&1 <<'PGEOF'
+      DO $$ BEGIN
+        FOR i IN 501..2000 LOOP
+          EXECUTE format('CREATE TABLE dsm_1013.t%s (id int, v text) USING %s DISTRIBUTED BY (id)',
+            lpad(i::text,4,'0'), CASE WHEN i%2=0 THEN 'ao_column' ELSE 'ao_row' END);
+        END LOOP;
+      END $$;
+      SELECT 'GROW_TABLES='||count(*) FROM pg_class
+        WHERE relnamespace='dsm_1013'::regnamespace AND relkind='r';
+      PGEOF
+    timeout_ms: 180000
+    expect:
+      exit_code: 0
+      stdout_contains:
+        - "GROW_TABLES=2000"
+
+  - name: "incremental-backup（核心, 用户真实命令）: gpbackup --leaf-partition-data --incremental 应成功(非崩 53000)"
+    kind: shell
+    cmd: |
+      su - gpadmin -c 'source $GPHOME/greenplum_path.sh;
+        gpbackup --dbname gpadmin --backup-dir /tmp/bk_bug1013 --include-schema dsm_1013 --leaf-partition-data --incremental --jobs 1' 2>&1
+    timeout_ms: 120000
+    expect:
+      exit_code: 0
+      stdout_contains:
+        - "Backup completed successfully"
+      not_contains:
+        - "too many dynamic shared memory segments"
+
+teardown:
+  # rm 并进含 `psql ` 的同一行（整行→shell driver 一次跑完 psql + rm）；单独的 rm 行会被
+  # normalizer 当 SQL 执行。teardown best-effort，失败非致命，但仍保持可正确执行。
+  - su - gpadmin -c "psql -h 127.0.0.1 -p 5432 -d gpadmin -qAtc 'DROP SCHEMA IF EXISTS dsm_1013 CASCADE'; rm -rf /tmp/bk_bug1013"
+
+created_by: chenqiang
+created_at: "2026-11-30"
+notes: |
+  来源：内网 issue #1013（现场 tibk-gp-011 / SynxDB4 4.5.4-4，cloudberry-backup）。处理记录见
+  gpbackup-issue/issue-1013-modcount-dsm-exhaustion.md。dsm_1013 schema / 平表 id,v 为通用构造，
+  无客户标识。
+
+  **BUG（gpbackup 侧 O(N) 分发，确定性）**：`getAllModCounts`（queries_incremental.go）串行
+  for 循环，一张 AO/CO 表一条 `gp_dist_random('pg_aoseg.<aoseg>')`。同文件
+  `getLastDDLTimestamps` / `getAORelFileNodes` 都是一条 SQL 查全表，唯 modcount 复杂度 O(表数)。
+  每条 gp_dist_random 占 DSM 槽位，表数累积占用超服务端上限 ≈ 64 + 5×MaxBackends → 某张表抛
+  `too many dynamic shared memory segments (SQLSTATE 53000)`；getModCount 用 FatalOnError →
+  首个命中即 abort 整个备份。修复向=批量化（UNION ALL / 一次 dispatch 聚合全部 aoseg modcount，
+  与另两函数对齐）；issue #1013 开着、修复**尚未实现/合入**（HEAD 仍未批量化）→ status=open。
+
+  **触发条件（源码确定）**：`collectsIncrementalMetadata()` = `!(METADATA_ONLY||DATA_ONLY) &&
+  LEAF_PARTITION_DATA`。即 **`--leaf-partition-data` 单独即触发** modcount 采集（给将来增分种
+  数据），`--incremental` 同路。用户现场命令是 `--leaf-partition-data --incremental` 组合，本
+  case 即按此组合复现（step 4 核心），另加 base 全备（step 2）作对照与 `--incremental` 的基底。
+
+  **为何 2000 张平表 / 阈值**：崩溃只取决于「单会话内扫过的 AO 关系数」是否超 DSM 槽位上限，与
+  是否分区无关（叶子分区=一个 AO 关系，getAllModCounts 一视同仁）。本集群（build 204，
+  max_connections=100 → MaxBackends≈128 → DSM 上限 ≈64+5×128=704）实测：裸 SQL 单会话/单事务
+  遍历 1000 张不同 aoseg **不崩**（gang 跨表复用、DSM 每条回收，/dev/shm 段数恒定），但**真实
+  gpbackup** 在 1500/2000/4000 张稳定崩、1000 张不崩 → 阈值约 (1000,1500]；2000 留足余量稳定
+  触发。**可移植性提醒**：若在 max_connections 很大的集群跑本 case，DSM 上限随之升高，需把表数
+  相应调大到 > ≈64+5×MaxBackends 才能复现（现场客户 max_connections=500 时靠数千叶子表触发）。
+
+  **信号设计（正=修复后行为）**：修复后 modcount 批量化 → incremental 备份正常完成，故正面期望
+  step 4 exit 0 + "Backup completed successfully" + not_contains "too many dynamic shared
+  memory segments"。BUG 时 gpbackup abort、exit 2、stdout 含 53000 → exit_code/stdout_contains/
+  not_contains 三重红。step 2 base-backup（500 表、上限内）作对照，build 新旧都应绿，排除
+  "备份管线本身坏了" 的假阴性。
+
+  **本机验证（2026-11-30，SynxDB4 4.5.4-3 build 204，bundled gpbackup 2.2.0，8 段单机）**：
+  - step 2 base @500：exit 0、"Backup completed successfully"（绿，对照成立）。
+  - step 4 incremental @2000：exit 2、`[CRITICAL]:-ERROR: too many dynamic shared memory
+    segments (SQLSTATE 53000)`，停在 "Querying table row mod counts" 后 → 预期红 = BUG 复现
+    （status=open）。另单独验证 `--leaf-partition-data` 全备 @2000/4000 同样崩（触发不依赖
+    `--incremental`），@1000 成功。
+  - 诚实修正：裸 SQL 层面（psql 单会话/单 REPEATABLE READ 事务遍历 1000 张不同 aoseg）复现不出
+    53000、/dev/shm DSM 段数恒定——说明「同一 psql 会话 gp_dist_random 累积/泄漏」假设在本集群
+    不成立；真正压垮 DSM 的是**真实 gpbackup 路径**下 O(表数) 的分发规模，故本 case 用真二进制
+    跑真实 backup（而非单测自造 state 绕 wiring）。
+  - 诚实边界：仅在 build 204 + gpbackup 2.2.0 实证复现 BUG（红）；#1013 修复尚未合入，无含修复
+    的 build，**未实证转绿**。待批量化修复落地、在修复版 gpbackup 回归全绿后翻 status open→fixed、
+    回填 source.fixed_version。
