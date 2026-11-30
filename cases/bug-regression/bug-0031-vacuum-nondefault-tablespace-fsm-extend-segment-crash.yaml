@@ -1,0 +1,165 @@
+id: bug-0031-vacuum-nondefault-tablespace-fsm-extend-segment-crash
+title: "[AO_ROW] 非默认(NFS)表空间分区子表首次 VACUUM → fsm_extend 空指针 → segment SIGSEGV(reset)"
+category: bug_regression
+status: open
+severity: high
+destructive: true
+
+source:
+  feishu_anchor: ""
+  reported_at: "2026-11-19"
+  fixed_version: ""
+  ext_doc_url: ""
+issue_url: "https://code.hashdata.xyz/field-engineering/dev_collaboration/-/issues/1055"
+tags: [ao_row, vacuum, analyze, tablespace, non-default-tablespace, nfs, fsm_extend, freespace, smgr, segment-crash, sigsegv, reset, partition, crash, regression]
+
+description: |
+  issue #1055（客户 LG CNS，与 #774/#887 同客户同家族；本 case 在 SynxDB4 4.5.4-3 build 204 复现）：
+  对**非默认表空间**里的 AO 分区**子表**执行**首次 VACUUM**（ETL/analyzedb 的 `VACUUM ANALYZE 子分区`）
+  时 segment 进程 SIGSEGV → segment reset；客户环境因 analyzedb 反复重试同批表导致主、镜像双故障
+  down、需 gprecoverseg。
+
+  **根因（研发已定位，MR !1564）**：对非默认表空间里的表第一次 VACUUM 时，segment 在
+  `fsm_extend()`（`src/backend/storage/freespace/freespace.c:637`）**空指针解引用**（`rel->rd_smgr`
+  为 NULL）。**与 ANALYZE 采样无关**——崩在 VACUUM 的 POST_CLEANUP 阶段对 AO 辅助表（aoseg 等）做
+  堆表 vacuum 时（core 栈 `fsm_extend → RecordPageWithFreeSpace → heap_vacuum_rel → vacuum_rel(辅助表)
+  → vacuum_rel(AO 子分区) → vacuum → ExecVacuum`）。客户的表在 NFS 非默认表空间 `/datat`，满足触发。
+
+  **关键边界**（研发结论 + 本机实测）：
+  - 只有**非默认表空间**的表触发；默认表空间不受影响。
+  - 崩的是**新文件的第一次 VACUUM**；同一表第二次 VACUUM（文件已在）不再崩。故本 case 每次
+    DROP+CREATE 让首次 VACUUM 落在崩溃路径。
+  - 单独 ANALYZE 不触发（崩在 VACUUM 相）；`reorganize=true` 本身不崩，崩的是其后第一次 VACUUM。
+
+  **修复**：cherry-pick `6d06a63a9b2`（Fix SIGSEGV in fsm_extend when vacuuming tables in
+  non-default tablespace），2x_stable / main 已含，**rc/2.5.4（build 204）缺失** → 本机必现。
+
+  **本 case 验证修复**（§4.1.1：正面 expect = 修复后行为=VACUUM 正常完成；红 = 仍有此 BUG=崩）：
+  正面期望核心步 `VACUUM ANALYZE` 子分区 psql 退出 0、不含连接断开文案。BUG 复现时：segment
+  SIGSEGV、psql 退出非 0、stdout(合并 stderr) 含 "server closed the connection" /
+  "terminated abnormally" → exit_code + not_contains 双红。
+
+  **破坏性**：本 case 会真实 reset 一个 segment（destructive=true，排到套件末尾跑）。本机单次触发
+  seg 快速 crash-recovery 重启、FTS 未 mark down、16 段仍全 up、无需 gprecoverseg（与客户"反复重试
+  →双故障"不同）。
+
+procedure: |
+  以客户同形态构造：非默认 **NFS 表空间** ts_repro_1055（真实 NFS 挂载，模拟客户 EMC Isilon /datat）
+  里建 AO_ROW 范围分区表、灌数，对叶子子分区做首次 `VACUUM ANALYZE` 触发 segment 崩。
+  1) precheck-tablespace（step 1）：核验 NFS 表空间 ts_repro_1055 存在（环境前置，缺则本步红、
+     立即暴露"前置未就位"而非崩在建表）。
+  2) seed-table（step 2）：在 ts_repro_1055 建 AO_ROW(zstd/7) 范围分区表 repro_1055（两叶子
+     p202604/p202607），灌 4 万行（两叶子各 2 万；含 text/numeric/md5 列）。每次先 DROP 保证**新文件**。
+  3) vacuum-analyze-leaf（step 3, 核心）：`VACUUM ANALYZE repro_1055_1_prt_p202604`（叶子首次
+     VACUUM）。修复后应退出 0、输出不含连接断开文案；BUG 时 segment SIGSEGV → psql 退出非 0 +
+     "server closed the connection"/"terminated abnormally" → 红。
+expected: |
+  - step 1 precheck：stdout 含 "TBS_OK"（NFS 表空间就位）。
+  - step 2 seed：exit 0 + "LEAF1=20000" + "LEAF2=20000"（两叶子灌数成功、表落在非默认表空间）。
+  - step 3 核心：修复后 exit 0 + 含 "VACUUM"，不含 "server closed the connection" /
+    "terminated abnormally"。BUG 复现时：segment SIGSEGV、psql exit≠0、stdout(含 stderr)
+    出现连接断开文案 → exit_code + not_contains 双红 = segment crash 复现。
+
+applies_to: {}
+preconditions: {}
+external_deps: []
+
+defaults:
+  database: gpadmin
+
+sessions: []
+
+setup:
+  - su - gpadmin -c "psql -h 127.0.0.1 -p 5432 -d gpadmin -qAtc 'DROP TABLE IF EXISTS repro_1055'"
+
+steps:
+  - name: "precheck-tablespace: 核验 NFS 非默认表空间 ts_repro_1055 就位（前置）"
+    kind: shell
+    cmd: |
+      su - gpadmin -c "psql -h 127.0.0.1 -p 5432 -d gpadmin -tAc \"SELECT 'TBS_OK='||pg_tablespace_location(oid) FROM pg_tablespace WHERE spcname='ts_repro_1055'\"" 2>&1
+    timeout_sec: 60
+    expect:
+      exit_code: 0
+      stdout_contains:
+        - "TBS_OK=/data0/nfs001/tbs1055"
+
+  - name: "seed-table: 在 NFS 表空间建 AO_ROW 范围分区表 + 灌 4 万行（每次新文件）"
+    kind: shell
+    cmd: |
+      su - gpadmin -c 'psql -h 127.0.0.1 -p 5432 -d gpadmin -v ON_ERROR_STOP=1 -f -' 2>&1 <<'PGEOF'
+      DROP TABLE IF EXISTS repro_1055;
+      CREATE TABLE repro_1055 (k text, v numeric, big text, dt text)
+        USING ao_row WITH (compresstype=zstd, compresslevel=7)
+        TABLESPACE ts_repro_1055 DISTRIBUTED BY (k)
+        PARTITION BY RANGE (dt)
+        (PARTITION p202604 START ('20260401') END ('20260501'),
+         PARTITION p202607 START ('20260701') END ('20260801'));
+      INSERT INTO repro_1055
+        SELECT 'K'||g, g, md5(g::text),
+               '2026'||(ARRAY['04','07'])[1+g%2]||lpad((1+g%28)::text,2,'0')
+        FROM generate_series(1, 40000) g;
+      SELECT 'LEAF1='||count(*) FROM repro_1055_1_prt_p202604;
+      SELECT 'LEAF2='||count(*) FROM repro_1055_1_prt_p202607;
+      PGEOF
+    timeout_sec: 120
+    expect:
+      exit_code: 0
+      stdout_contains:
+        - "LEAF1=20000"
+        - "LEAF2=20000"
+
+  - name: "vacuum-analyze-leaf（核心）: 叶子子分区首次 VACUUM ANALYZE 不应 crash segment"
+    kind: shell
+    cmd: |
+      su - gpadmin -c "psql -h 127.0.0.1 -p 5432 -d gpadmin -c 'VACUUM ANALYZE repro_1055_1_prt_p202604'" 2>&1
+    timeout_sec: 120
+    expect:
+      exit_code: 0
+      stdout_contains:
+        - "VACUUM"
+      not_contains:
+        - "server closed the connection"
+        - "terminated abnormally"
+        - "connection to server was lost"
+
+teardown:
+  - su - gpadmin -c "psql -h 127.0.0.1 -p 5432 -d gpadmin -qAtc 'DROP TABLE IF EXISTS repro_1055'"
+
+created_by: chenqiang
+created_at: "2026-11-30"
+notes: |
+  来源：内网 issue #1055（客户 LG CNS，作者 chenqiang；研发 yangjianghua 在 note 15 给出确定性
+  复现并定位，MR !1564）。表/列为通用构造（repro_1055 k/v/big/dt），无客户标识。表空间 ts_repro_1055
+  指向真实 NFS 挂载 /data0/nfs001/tbs1055（192.168.195.203:/data0/nfs001，nfs4.2），模拟客户 EMC
+  Isilon /datat 非默认表空间。
+
+  **BUG（确定性，segment crash）**：非默认表空间里的表第一次 VACUUM 时 `fsm_extend()`
+  (freespace.c:637) 对 `rel->rd_smgr`(NULL) 解引用 → SIGSEGV；崩在 VACUUM POST_CLEANUP 相对 AO
+  辅助表(aoseg)做堆表 vacuum 时（栈 fsm_extend→RecordPageWithFreeSpace→heap_vacuum_rel→
+  vacuum_rel(辅助)→vacuum_rel(AO 子分区)→vacuum→ExecVacuum），与 ANALYZE 采样无关。修复 cherry-pick
+  `6d06a63a9b2`，2x_stable/main 已含、rc/2.5.4(build 204) 缺 → 必现。本质是上游 cbdb 引入、同步时
+  rc/2.5.4 漏带该修复。
+
+  **信号设计（正=修复后行为）**：核心步 `VACUUM ANALYZE 叶子` 用 `2>&1` 合并 stderr 到 stdout
+  （assertions 的 not_contains/stdout_contains 只读 stdout）。修复后 psql exit0 + 打印 "VACUUM" +
+  无连接断开文案；BUG 时 segment SIGSEGV → psql exit≠0 + "server closed the connection
+  unexpectedly"/"terminated abnormally" → exit_code + not_contains 双红。
+
+  **为何每次 DROP+CREATE / 为何核心步前有 seed**：崩只在**新文件的首次 VACUUM**；本机实测同一表
+  第二次 VACUUM（文件已在）成功不崩。故 seed-table 每次 DROP 重建拿到新 relfilenode/新文件，核心步
+  的 VACUUM 即"首次" → 落在 fsm_extend 崩溃路径。单独 ANALYZE 不触发（崩在 VACUUM 相）。
+
+  **destructive=true**：本 case 真实 reset 一个 segment（排到套件末尾跑，§5.3.3）。
+
+  **本机验证（2026-11-30，SynxDB4 4.5.4-3 build 204，8 主 8 镜像跨主机 mdw/sdw1/sdw2）**：
+  - seed 4 万行（两叶子各 2 万、均落 ts_repro_1055）。
+  - 核心步 `VACUUM ANALYZE repro_1055_1_prt_p202604`：客户端
+    `ERROR: Error on receive from seg2 192.168.194.60:6002 ... server closed the connection
+    unexpectedly / server terminated abnormally`，psql exit=1 → 预期红 = segment SIGSEGV 复现
+    （status=open）。崩后 2s 查 gp_segment_configuration：**16 up / 0 down / 0 not-sync**，seg2
+    快速 crash-recovery 自愈、FTS 未 mark down、镜像未提升、**无需 gprecoverseg**。
+  - 诚实边界：仅在 build 204（rc/2.5.4，缺 6d06a63a9b2）实证红；修复已在 2x_stable/main，本机无含
+    修复的 build，**未实证转绿**。待 rc/2.5.4+ 含 !1564/6d06a63a9b2 的 build 回归该步转绿后翻
+    status open→fixed、回填 source.fixed_version。
+  - 诚实修正：第二次对同一(未重建)叶子 VACUUM **不崩**（exit0）——证实"首次 vacuum 新文件"才触发，
+    故用例靠每次 DROP+CREATE 保证可重复复现，而非依赖脏状态。
