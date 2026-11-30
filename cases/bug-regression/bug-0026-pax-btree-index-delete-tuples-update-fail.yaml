@@ -1,0 +1,139 @@
+id: bug-0026-pax-btree-index-delete-tuples-update-fail
+title: "[PAX] 带 btree 索引的 PAX 表 UPDATE / delete-then-insert 应成功，而非 ERROR: not supported on pax relations: IndexDeleteTuples"
+category: bug_regression
+status: open
+severity: high
+destructive: false
+
+source:
+  feishu_anchor: ""
+  reported_at: "2026-11-24"
+  fixed_version: ""
+  ext_doc_url: ""
+issue_url: "https://code.hashdata.xyz/field-engineering/dev_collaboration/-/issues/1067"
+tags: [pax, btree, index, update, delete, insert, unique-index, index_delete_tuples, bt-page-cleanup, regression]
+
+description: |
+  issue #1067（复现版本 Lightning2.8.1 / SynxDB4.8.1）：对带 btree 索引的 PAX 表做
+  UPDATE（或 unique 索引下的 delete-then-insert）失败，报
+
+      ERROR:  not supported on pax relations: IndexDeleteTuples  (segN ...)
+
+  根因（MR !1580 "Skip btree page cleanup for pax tables too" 描述）：当 btree 叶页写满时，
+  `_bt_delete_or_dedup_one_page()` 会尝试 simple / bottom-up index deletion，调用表 AM 的
+  `index_delete_tuples` 回调。PAX 未实现该回调 → 报错。btree 对 AO 表早就提前返回跳过该步，
+  修复改用 `RelationIsNonblockRelation()` 让 PAX 表也和 AO 表一样跳过叶页清理。
+  修复已 merge：MR !1580（#2290）→ 目标分支 rc/2.5.4（2026-11-27 merged），closes #1067。
+
+  触发条件（叶页必须写满才会走到清理路径，故需要约 10 万行规模）：
+    - 场景1 delete-then-insert：需要 **unique** btree 索引。先 INSERT 10 万 → 全 DELETE →
+      再 INSERT 10 万，第二次插入在维护 unique 索引时触发叶页清理 → 报错。
+    - 场景2 update：**普通** btree 索引即可。INSERT 10 万后 UPDATE 全表，更新索引列相关
+      叶页时触发清理 → 报错。
+
+  **本 case 验证修复**（design.md §4.1.1：正面 expect=修复后行为，红=仍有此 BUG）：
+  两个场景的 DML 都应成功、打印成功 marker（S1_CNT=100000 / S2_SUM=100000），且
+  stdout 不含 "IndexDeleteTuples"。
+
+procedure: |
+  全程 kind:shell + psql -f（-v ON_ERROR_STOP=1）。bug 存在时 DML 报错 → psql exit 3 →
+  step 红；修复后 DML 成功 → 末尾 marker SELECT 打印 → exit 0 → step 绿。两个场景各一 step。
+  1) scenario1-delete-then-insert-unique (step 1): 建 PAX 表 t1 + unique 索引，INSERT 10 万
+     → DELETE 全部 → 再 INSERT 10 万；期望第二次 INSERT 成功，count=100000（S1_CNT=100000）。
+  2) scenario2-update-normal-index (step 2): 建 PAX 表 t2(id,v) + 普通索引，INSERT 10 万
+     (v=0) → UPDATE v=v+1；期望 UPDATE 成功，sum(v)=100000、count=100000
+     (S2_SUM=100000 S2_CNT=100000)。
+expected: |
+  - scenario1-delete-then-insert-unique：第二次 INSERT 成功，含 "S1_CNT=100000"，
+    exit 0，不含 "IndexDeleteTuples"（修复后行为）。
+    BUG 复现时：第二次 INSERT 报 IndexDeleteTuples → psql exit 3 → marker 不打印 → 红。
+  - scenario2-update-normal-index：UPDATE 成功，含 "S2_SUM=100000" + "S2_CNT=100000"，
+    exit 0，不含 "IndexDeleteTuples"（修复后行为）。
+    BUG 复现时：UPDATE 报 IndexDeleteTuples → psql exit 3 → marker 不打印 → 红。
+
+applies_to: {}
+preconditions: {}
+external_deps: []
+
+defaults:
+  database: gpadmin
+
+sessions: []
+
+setup:
+  - su - gpadmin -c "psql -h 127.0.0.1 -p 5432 -d gpadmin -c 'DROP SCHEMA IF EXISTS lbr_bug1067 CASCADE'"
+
+steps:
+  - name: "scenario1-delete-then-insert-unique: PAX 表 + unique btree 索引，INSERT10万→DELETE→再INSERT10万 应成功(非 IndexDeleteTuples)"
+    kind: shell
+    cmd: |
+      su - gpadmin -c 'psql -h 127.0.0.1 -p 5432 -d gpadmin -v ON_ERROR_STOP=1 -f -' 2>&1 <<'PGEOF'
+      CREATE SCHEMA IF NOT EXISTS lbr_bug1067;
+      DROP TABLE IF EXISTS lbr_bug1067.t1;
+      CREATE TABLE lbr_bug1067.t1(id int) USING pax DISTRIBUTED BY (id);
+      CREATE UNIQUE INDEX t1_id ON lbr_bug1067.t1(id);
+      INSERT INTO lbr_bug1067.t1 SELECT generate_series(1,100000);
+      DELETE FROM lbr_bug1067.t1;
+      INSERT INTO lbr_bug1067.t1 SELECT generate_series(1,100000);
+      SELECT 'S1_CNT='||count(*) AS marker FROM lbr_bug1067.t1;
+      PGEOF
+    timeout_ms: 120000
+    expect:
+      exit_code: 0
+      stdout_contains: ["S1_CNT=100000"]
+      not_contains: ["IndexDeleteTuples", "not supported on pax relations"]
+
+  - name: "scenario2-update-normal-index: PAX 表 + 普通 btree 索引，INSERT10万(v=0)→UPDATE 全表 应成功(非 IndexDeleteTuples)"
+    kind: shell
+    cmd: |
+      su - gpadmin -c 'psql -h 127.0.0.1 -p 5432 -d gpadmin -v ON_ERROR_STOP=1 -f -' 2>&1 <<'PGEOF'
+      CREATE SCHEMA IF NOT EXISTS lbr_bug1067;
+      DROP TABLE IF EXISTS lbr_bug1067.t2;
+      CREATE TABLE lbr_bug1067.t2(id int, v int) USING pax DISTRIBUTED BY (id);
+      CREATE INDEX t2_id ON lbr_bug1067.t2(id);
+      INSERT INTO lbr_bug1067.t2 SELECT g, 0 FROM generate_series(1,100000) g;
+      UPDATE lbr_bug1067.t2 SET v = v + 1;
+      SELECT 'S2_SUM='||sum(v)||' S2_CNT='||count(*) AS marker FROM lbr_bug1067.t2;
+      PGEOF
+    timeout_ms: 120000
+    expect:
+      exit_code: 0
+      stdout_contains: ["S2_SUM=100000", "S2_CNT=100000"]
+      not_contains: ["IndexDeleteTuples", "not supported on pax relations"]
+
+teardown:
+  - su - gpadmin -c "psql -h 127.0.0.1 -p 5432 -d gpadmin -c 'DROP SCHEMA IF EXISTS lbr_bug1067 CASCADE'"
+
+created_by: chenqiang
+created_at: "2026-11-30"
+notes: |
+  来源：内网 issue #1067 "[I2C] PAX ERROR: not supported on pax relations: IndexDeleteTuples"
+  （cloned from #1054；作者 yangyu；状态=已解决）。issue 原文给出 2 个复现场景，本 case 一一
+  对应为 2 个 step，未加改写（表名 t1/t2、schema 用 issue 号 lbr_bug1067，无客户/内部标识）。
+
+  **BUG（确定性）**：带 btree 索引的 PAX 表，当叶页写满触发清理路径时，btree 调 PAX 未实现的
+  `index_delete_tuples` 回调 → `ERROR: not supported on pax relations: IndexDeleteTuples`。
+  需 ~10 万行把叶页填满才会触发；小数据量不报错，故两 step 都用 generate_series(1,100000)。
+
+  **判定语义**（§4.1.1 正面期望=修复后行为）：正面 marker = DML 成功后的计数
+  （S1_CNT=100000 / S2_SUM=100000 S2_CNT=100000）。bug 存在时 DML 在报错处中止
+  （ON_ERROR_STOP=1 → psql exit 3），marker 不打印、stdout 经 2>&1 含 IndexDeleteTuples
+  → exit_code / stdout_contains / not_contains 三条同时失败 → 红。三重锁确保测的是
+  "DML 真的跑完并落数据"而非仅"报错文案变了"。
+
+  **为何 kind:shell + psql 而非 kind:sql**：错误由 segment 在 DML 执行中抛出；用 psql -f +
+  ON_ERROR_STOP=1 可拿到确定的 exit 3 做硬门，并用 2>&1 把 segment 报错收进 stdout 供
+  not_contains 精确匹配。DML 本身事务安全，但 shell+psql 的 exit/stderr 语义更适合"报错即红"。
+
+  **根因与修复**：btree 叶页满时 `_bt_delete_or_dedup_one_page()` 走 simple / bottom-up index
+  deletion，调 AM 的 index_delete_tuples；PAX 无此回调。AO 表早已提前返回跳过，修复用
+  `RelationIsNonblockRelation()` 让 PAX 也跳过。MR !1580（#2290）merged → rc/2.5.4
+  （2026-11-27），closes #1067。
+
+  **本机验证（2026-11-30，SynxDB4 4.5.4-3 build 204，编译于 2026-10-20，8 段）**：
+  - 该 build 编译时间早于修复 merge（2026-11-27），预期仍复现——实测两场景均
+    `ERROR: not supported on pax relations: IndexDeleteTuples`，step 脚本原样跑 exit=3、
+    marker 未打印、stdout 含 IndexDeleteTuples → 两 step 均红 = BUG 复现（status=open）。
+  - 诚实边界：仅在 build 204 实证复现；修复虽已 merge 进 rc/2.5.4，但本机无该 build，
+    **未在修复后的 build 上实证转绿**。待在含 MR !1580 的 build（rc/2.5.4+）上回归全绿后，
+    再把 status open→fixed 并回填 source.fixed_version = 验证不复现的 build 号。
