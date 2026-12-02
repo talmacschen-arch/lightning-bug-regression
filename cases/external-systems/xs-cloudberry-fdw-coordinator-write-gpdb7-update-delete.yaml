@@ -1,4 +1,4 @@
-id: xs-cloudberry-fdw-coordinator-write-update-delete
+id: xs-cloudberry-fdw-coordinator-write-gpdb7-update-delete
 title: "[cloudberry_fdw] mpp_execute='coordinator' 写远端 GPDB 分布式表：UPDATE/DELETE 应真实生效且不跨段误伤(远端实际状态校验)，而非静默空操作 / 静默数据损坏"
 category: external_systems
 status: fixed

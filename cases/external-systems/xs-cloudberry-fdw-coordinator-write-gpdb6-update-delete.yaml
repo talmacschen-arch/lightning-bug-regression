@@ -29,7 +29,7 @@ description: |
   根因均在 cloudberry_fdw（本机 Lightning）侧代码，与远端 GPDB 版本无关——只要远端是
   分布式 MPP 表（ctid 段内唯一）即可触发/验证。
 
-  **与姊妹 case 的区别**：xs-cloudberry-fdw-coordinator-write-update-delete 当时 GP6 集群不可用，
+  **与姊妹 case 的区别**：xs-cloudberry-fdw-coordinator-write-gpdb7-update-delete 当时 GP6 集群不可用，
   改用本地 GPDB7 作远端代验修复（诚实边界：未在 report 原文的 GP6 环境实证）。本 case 补上这一
   缺口——**远端用 reportD 原文的 GPDB6.27**（external_deps: [gpdb6]，本地 mdw:15432），DUT 用
   **更新的 HashData Lightning 2.5.5** 实证两 bug 不复现。
@@ -178,7 +178,7 @@ notes: |
   GPDB6 只是 FDW 的远端目标。
 
   **为何这是 reportD 原文环境的实证**：reportD（2026-09-18）在 Lightning 2.5.3-4 → 远端 GPDB6.27.1
-  上复现两 bug。姊妹 case（xs-cloudberry-fdw-coordinator-write-update-delete）当时 GP6 不可用，
+  上复现两 bug。姊妹 case（xs-cloudberry-fdw-coordinator-write-gpdb7-update-delete）当时 GP6 不可用，
   用本地 GPDB7 代验修复，留下"未在 report 原文 GP6 环境实证"的诚实边界。本 case 远端换回
   GPDB6.27，DUT 换成更新的 Lightning 2.5.5，在原始产品线 + 新内核上实证修复。
 
