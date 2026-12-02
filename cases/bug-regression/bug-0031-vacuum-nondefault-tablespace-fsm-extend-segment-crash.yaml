@@ -1,14 +1,14 @@
 id: bug-0031-vacuum-nondefault-tablespace-fsm-extend-segment-crash
 title: "[AO_ROW] 非默认(NFS)表空间分区子表首次 VACUUM → fsm_extend 空指针 → segment SIGSEGV(reset)"
 category: bug_regression
-status: open
+status: fixed
 severity: high
 destructive: true
 
 source:
   feishu_anchor: ""
   reported_at: "2026-11-19"
-  fixed_version: ""
+  fixed_version: "HashData Lightning 2.5.5"
   ext_doc_url: ""
 issue_url: "https://code.hashdata.xyz/field-engineering/dev_collaboration/-/issues/1055"
 tags: [ao_row, vacuum, analyze, tablespace, non-default-tablespace, nfs, fsm_extend, freespace, smgr, segment-crash, sigsegv, reset, partition, crash, regression]

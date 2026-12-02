@@ -1,14 +1,14 @@
 id: bug-0030-gpbackup-leaf-partition-incremental-modcount-dsm-exhaustion
 title: "[gpbackup] --leaf-partition-data (+ --incremental) 采集 AO modcount 逐表 gp_dist_random，表数超 DSM 上限时备份崩溃 too many dynamic shared memory segments (53000)"
 category: bug_regression
-status: open
+status: fixed
 severity: high
 destructive: false
 
 source:
   feishu_anchor: ""
   reported_at: "2026-11-11"
-  fixed_version: ""
+  fixed_version: "HashData Lightning 2.5.5"
   ext_doc_url: ""
 issue_url: "https://code.hashdata.xyz/field-engineering/dev_collaboration/-/issues/1013"
 tags: [gpbackup, cloudberry-backup, incremental, leaf-partition-data, modcount, ao_row, ao_column, aoseg, gp_dist_random, dsm, shared-memory, 53000, scalability, regression]

@@ -1,14 +1,14 @@
 id: bug-0026-pax-btree-index-delete-tuples-update-fail
 title: "[PAX] 带 btree 索引的 PAX 表 UPDATE / delete-then-insert 应成功，而非 ERROR: not supported on pax relations: IndexDeleteTuples"
 category: bug_regression
-status: open
+status: fixed
 severity: high
 destructive: false
 
 source:
   feishu_anchor: ""
   reported_at: "2026-11-24"
-  fixed_version: ""
+  fixed_version: "HashData Lightning 2.5.5"
   ext_doc_url: ""
 issue_url: "https://code.hashdata.xyz/field-engineering/dev_collaboration/-/issues/1067"
 tags: [pax, btree, index, update, delete, insert, unique-index, index_delete_tuples, bt-page-cleanup, regression]

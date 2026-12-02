@@ -1,14 +1,14 @@
 id: bug-0028-pathkey-union-all-right-join-groupagg-createplan
 title: "[Planner] UNION ALL(两臂 GROUP BY) + RIGHT JOIN + sort-based GroupAggregate 应能出计划，而非 legacy planner 报 'could not find pathkey item to sort (createplan.c:7523)'"
 category: bug_regression
-status: open
+status: fixed
 severity: medium
 destructive: false
 
 source:
   feishu_anchor: ""
   reported_at: "2026-11-20"
-  fixed_version: ""
+  fixed_version: "HashData Lightning 2.5.5"
   ext_doc_url: ""
 issue_url: "https://code.hashdata.xyz/field-engineering/dev_collaboration/-/issues/1056"
 tags: [planner, legacy-planner, pathkey, createplan, union-all, right-join, group-aggregate, agg-sorted, enable-sort, enable-groupagg, orca-fallback, filter-aggregate, regression]
