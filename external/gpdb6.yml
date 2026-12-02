@@ -1,0 +1,38 @@
+# external/gpdb6.yml — local GPDB6 (Greenplum 6.27.1) cluster used as the
+# REMOTE target for cloudberry_fdw coordinator-write tests that reproduce
+# reportD's ORIGINAL environment (reportD_gp6_coordinator_write_bug.md).
+#
+# Topology (实测 2026-12-02): master on this same box (mdw), port 15432,
+# dbname postgres, 4 primary segments (content 0–3). Distributed MPP →
+# ctid is per-segment-unique (a single ctid like (0,1) has one row in EACH
+# of the 4 segments), which is exactly what the cloudberry_fdw
+# coordinator-write Bug2 (cross-segment mis-update) hinges on. gpadmin
+# connects by trust (no password).
+#
+# NOTE: this is a SEPARATE cluster from the DUT. The DUT (external/dut.yml)
+# is the HashData Lightning 2.5.5 cluster on port 5432 — that is
+# where cloudberry_fdw lives and where the case runs its DML. GPDB6 here is
+# only the FDW's remote endpoint.
+#
+# Case YAMLs reference this via Jinja:
+#   {{ external.gpdb6.host }}      -> mdw
+#   {{ external.gpdb6.port }}      -> 15432
+#   {{ external.gpdb6.database }}  -> postgres
+#   {{ external.gpdb6.user }}      -> gpadmin
+#
+# Declare in case: `external_deps: [gpdb6]`
+#
+# The cloudberry_fdw SERVER points at host/port above with
+# mpp_execute 'coordinator'; the user mapping uses `password_required 'false'`
+# since gpadmin (DUT superuser) → GPDB6 gpadmin is trust-authenticated.
+host: mdw
+port: 15432
+database: postgres
+user: gpadmin
+extras:
+  gp_version: "6.27.1"
+  segments: 4
+  # reportD's original remote was GPDB6.27.1 (192.168.199.49:5432); this
+  # local GP6 master on mdw:15432 is the same product line and reproduces
+  # the same per-segment-ctid precondition. The coordinator-mode FDW only
+  # connects from the DUT QD (same host mdw), so loopback-resolvable is enough.
