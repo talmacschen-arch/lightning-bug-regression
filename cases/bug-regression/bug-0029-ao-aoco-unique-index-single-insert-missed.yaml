@@ -1,14 +1,14 @@
 id: bug-0029-ao-aoco-unique-index-single-insert-missed
 title: "[AO/AOCO] 唯一索引在同一条 INSERT 内部漏判：含重复键的单条 INSERT 应报 duplicate key，而非静默插入成功"
 category: bug_regression
-status: open
+status: fixed
 severity: high
 destructive: false
 
 source:
   feishu_anchor: ""
   reported_at: "2026-11-10"
-  fixed_version: ""
+  fixed_version: "HashData Lightning 2.5.5"
   ext_doc_url: ""
 issue_url: "https://code.hashdata.xyz/field-engineering/dev_collaboration/-/issues/1027"
 tags: [ao_row, ao_column, aoco, unique-index, primary-key, block-directory, minipage, placeholder, duplicate-key, insert, data-correctness, regression]

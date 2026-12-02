@@ -1,14 +1,14 @@
 id: bug-0027-orca-ao-inplace-update-attribute-not-found
 title: "[ORCA] AO/AOCS/PAX 表 UPDATE 非分布键列时 ORCA 应出计划，而非回退 PG planner 报 'Attribute number N not found in project list'"
 category: bug_regression
-status: open
+status: fixed
 severity: medium
 destructive: false
 
 source:
   feishu_anchor: ""
   reported_at: "2026-11-20"
-  fixed_version: ""
+  fixed_version: "HashData Lightning 2.5.5"
   ext_doc_url: ""
 issue_url: "https://code.hashdata.xyz/field-engineering/dev_collaboration/-/issues/1057"
 tags: [orca, ao_row, ao_column, aocs, pax, append-optimized, update, split-update, in-place-update, optimizer-fallback, attribute-not-found, regression]
